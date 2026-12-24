@@ -4,6 +4,9 @@ import json
 import os
 import re
 import signal
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import subprocess
 import tempfile
@@ -68,6 +71,9 @@ def ai_unavailable(error=None):
         elif "gemini http 404" in lower:
             status = "model_unavailable"
             action = "Set the POC_GEMINI_MODEL Actions repository variable to an available model, such as gemini-3.8-flash. Check Google AI Studio for model access."
+        elif "gemini temporarily unavailable" in lower:
+            status = "temporary_unavailability"
+            action = "The Gemini provider returned transient server errors after retries. The pipeline evidence below remains the source for diagnosing the original pipeline failure; try AI reporting again later."
         else:
             status = "unavailable"
             action = "Inspect the failure-report job and its artifacts for provider, setup, model-access or network errors."
@@ -173,20 +179,26 @@ def explain_gemini(prompt):
         data=json.dumps(payload).encode(), method="POST",
         headers={"Content-Type": "application/json", "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=180) as response:
-            raw = response.read(2_000_001)
+        opener = urllib.request.build_opener(NoRedirect())
+        for attempt in range(3):
+            try:
+                with opener.open(request, timeout=180) as response:
+                    raw = response.read(2_000_001)
+                break
+            except urllib.error.HTTPError as error:
+                retryable = error.code in {500, 502, 503, 504}
+                if not retryable or attempt == 2:
+                    code = error.code
+                    detail = _gemini_http_detail(error)
+                    if retryable:
+                        raise RuntimeError(f"Gemini temporarily unavailable after 3 attempts (HTTP {code}): {bounded(detail, 2000)}") from None
+                    raise RuntimeError(f"Gemini HTTP {code}: {bounded(detail, 2000)}") from None
+                delay = min(30, max(2 ** (attempt + 1), _retry_after_seconds(error.headers)))
+                error.close()
+                time.sleep(delay)
         if len(raw) > 2_000_000:
             raise RuntimeError("Gemini response exceeded 2 MB limit")
         result = json.loads(raw)
-    except urllib.error.HTTPError as error:
-        # Retain only the provider error, never an echoed prompt or response body.
-        try:
-            detail = json.loads(error.read(16000)).get("error", {}).get("message", "Request failed")
-        except (ValueError, AttributeError):
-            detail = "Request failed"
-        finally:
-            error.close()
-        raise RuntimeError(f"Gemini HTTP {error.code}: {bounded(detail, 2000)}") from None
     except (urllib.error.URLError, TimeoutError):
         raise RuntimeError("Gemini network request failed or timed out") from None
     candidates = result.get("candidates") or []
@@ -202,6 +214,34 @@ def explain_gemini(prompt):
         "mode": "ai", "provider": "gemini", "model": model,
         "usage": result.get("usageMetadata"), "cost_usd": None,
         "cost_note": "Gemini token usage is reported when available; reconcile billed cost with Google AI Studio."}
+
+
+def _retry_after_seconds(headers):
+    """Return a bounded Retry-After delay, supporting seconds and HTTP dates."""
+    value = headers.get("Retry-After") if headers else None
+    if not value:
+        return 0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return max(0, min(30, seconds))
+
+
+def _gemini_http_detail(error):
+    # Retain only the provider error, never an echoed prompt or response body.
+    try:
+        return json.loads(error.read(16000)).get("error", {}).get("message", "Request failed")
+    except (ValueError, AttributeError):
+        return "Request failed"
+    finally:
+        error.close()
 
 
 def run_codex_process(command, prompt, cwd, env):
